@@ -1,0 +1,178 @@
+{
+  "project": "Context-Aware Trust-Based DevOps Framework",
+  "description": "Simulated test scenarios for Trust Evaluation Engine validation",
+  "version": "1.0",
+
+  "scenarios": [
+    {
+      "id": "CASE-01",
+      "name": "Alice — Admin, Secure Office Environment",
+      "description": "Fully trusted user on a managed device in the office during working hours",
+      "expected_trust_level": "HIGH",
+      "expected_action": "ALLOW",
+      "expected_target": "production",
+      "context": {
+        "user_role":         "admin",
+        "location":          "office",
+        "device_status":     "secure",
+        "time_context":      "working_hours",
+        "network_condition": "corporate_lan"
+      }
+    },
+
+    {
+      "id": "CASE-02",
+      "name": "Bob — Developer on Public WiFi",
+      "description": "Developer working remotely from a coffee shop on an unmanaged network",
+      "expected_trust_level": "MEDIUM",
+      "expected_action": "RESTRICT",
+      "expected_target": "staging",
+      "context": {
+        "user_role":         "developer",
+        "location":          "untrusted",
+        "device_status":     "partially_secure",
+        "time_context":      "working_hours",
+        "network_condition": "public_wifi"
+      }
+    },
+
+    {
+      "id": "CASE-03",
+      "name": "Unknown User — Insecure Device, Off-Hours",
+      "description": "Unidentified user attempting a deployment at night from an unknown location",
+      "expected_trust_level": "LOW",
+      "expected_action": "BLOCK",
+      "expected_target": "none",
+      "context": {
+        "user_role":         "unknown",
+        "location":          "untrusted",
+        "device_status":     "insecure",
+        "time_context":      "off_hours",
+        "network_condition": "unknown"
+      }
+    },
+
+    {
+      "id": "CASE-04",
+      "name": "Admin on Tor Proxy (Override Block)",
+      "description": "High-privilege user but routed through anonymizing proxy — override triggers",
+      "expected_trust_level": "LOW",
+      "expected_action": "BLOCK",
+      "expected_target": "none",
+      "note": "Policy override RULE-003 fires to force LOW regardless of score",
+      "context": {
+        "user_role":         "admin",
+        "location":          "trusted",
+        "device_status":     "secure",
+        "time_context":      "working_hours",
+        "network_condition": "tor_proxy"
+      }
+    },
+
+    {
+      "id": "CASE-05",
+      "name": "Admin — Good Score but Off-Hours (Off-Hours Cap)",
+      "description": "Administrator with high credentials deploying outside business hours",
+      "expected_trust_level": "MEDIUM",
+      "expected_action": "RESTRICT",
+      "expected_target": "staging",
+      "note": "Policy override RULE-004 caps trust at MEDIUM during off-hours",
+      "context": {
+        "user_role":         "admin",
+        "location":          "office",
+        "device_status":     "secure",
+        "time_context":      "off_hours",
+        "network_condition": "corporate_vpn"
+      }
+    },
+
+    {
+      "id": "CASE-06",
+      "name": "Tester — Home Network, Working Hours",
+      "description": "QA tester working from home during normal business hours",
+      "expected_trust_level": "MEDIUM",
+      "expected_action": "RESTRICT",
+      "expected_target": "staging",
+      "context": {
+        "user_role":         "tester",
+        "location":          "home",
+        "device_status":     "secure",
+        "time_context":      "working_hours",
+        "network_condition": "home_network"
+      }
+    },
+
+    {
+      "id": "CASE-07",
+      "name": "Developer — VPN, Secure Device",
+      "description": "Developer connected through corporate VPN with a managed device",
+      "expected_trust_level": "HIGH",
+      "expected_action": "ALLOW",
+      "expected_target": "production",
+      "context": {
+        "user_role":         "developer",
+        "location":          "trusted",
+        "device_status":     "secure",
+        "time_context":      "working_hours",
+        "network_condition": "corporate_vpn"
+      }
+    },
+
+    {
+      "id": "CASE-08",
+      "name": "Guest User — Any Context",
+      "description": "External guest or contractor with minimal privileges",
+      "expected_trust_level": "LOW",
+      "expected_action": "BLOCK",
+      "expected_target": "none",
+      "context": {
+        "user_role":         "guest",
+        "location":          "untrusted",
+        "device_status":     "insecure",
+        "time_context":      "working_hours",
+        "network_condition": "public_wifi"
+      }
+    }
+  ],
+
+  "trust_thresholds": {
+    "HIGH":   "score >= 75  → ALLOW full production deployment",
+    "MEDIUM": "score >= 40  → RESTRICT to staging / canary only",
+    "LOW":    "score < 40   → BLOCK pipeline entirely"
+  },
+
+  "factor_weights": {
+    "user_role":         25,
+    "location":          20,
+    "device_status":     25,
+    "time_context":      15,
+    "network_condition": 15
+  },
+
+  "override_rules": [
+    {
+      "id":          "RULE-001",
+      "trigger":     "device_status == 'compromised'",
+      "action":      "Force LOW",
+      "description": "Compromised device — block regardless of other factors"
+    },
+    {
+      "id":          "RULE-002",
+      "trigger":     "location == 'blacklisted'",
+      "action":      "Force LOW",
+      "description": "Blacklisted geolocation — block immediately"
+    },
+    {
+      "id":          "RULE-003",
+      "trigger":     "network_condition == 'tor_proxy'",
+      "action":      "Force LOW",
+      "description": "Anonymizing proxy detected — block"
+    },
+    {
+      "id":          "RULE-004",
+      "trigger":     "time_context == 'off_hours'",
+      "action":      "Cap at MEDIUM",
+      "description": "Off-hours deployments capped at staging, never production"
+    }
+  ]
+}
