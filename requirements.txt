@@ -1,0 +1,23 @@
+# =============================================================================
+#  requirements.txt
+#  Project: Context-Aware Trust-Based DevOps Framework
+# =============================================================================
+#  Install:  pip install -r requirements.txt
+#  Docker:   COPY requirements.txt . && pip install --no-cache-dir -r requirements.txt
+# =============================================================================
+
+# ── Core (used by trust_engine.py and policy_engine.py) ──────────────────────
+python-dateutil>=2.9.0      # UTC timestamp parsing helpers
+
+# ── Testing ────────────────────────────────────────────────────────────────────
+pytest>=8.0.0               # test runner
+pytest-cov>=5.0.0           # coverage reporting
+
+# ── Security scanning ─────────────────────────────────────────────────────────
+bandit>=1.7.0               # static security analysis (used in Jenkins Stage 3)
+
+# ── Notifications / integrations (optional, used by policy_engine alerts) ─────
+requests>=2.31.0            # HTTP requests for Slack/PagerDuty webhooks
+
+# ── Linting / code quality ────────────────────────────────────────────────────
+flake8>=7.0.0               # PEP 8 linting
