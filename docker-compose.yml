@@ -3,93 +3,70 @@
 #  Project: Context-Aware Trust-Based DevOps Framework
 # =============================================================================
 #  Services:
-#    jenkins   — Jenkins CI/CD server (with Docker-in-Docker socket mount)
-#    app       — Trust-Based DevOps app (trust_engine + policy_engine)
-#    app-staging — Staging instance of the app
+#    jenkins     — Jenkins CI/CD server (built from jenkins.Dockerfile)
+#    app         — Trust engine app (production)
+#    app-staging — Trust engine app (staging, started via --profile staging)
 #
-#  Usage:
-#    Start stack:         docker-compose up -d
-#    View logs:           docker-compose logs -f
-#    Stop stack:          docker-compose down
-#    Rebuild app:         docker-compose build app
-#    Jenkins UI:          http://localhost:8080
-#    Get Jenkins password: docker exec jenkins cat /var/jenkins_home/secrets/initialAdminPassword
+#  Quick start:
+#    docker login                          # authenticate with Docker Hub first
+#    docker-compose build                  # build custom Jenkins image
+#    docker-compose up -d                  # start Jenkins + prod app
+#    docker-compose logs -f jenkins        # watch Jenkins boot (~60s)
+#    open http://localhost:8080            # Jenkins UI
+#    docker exec jenkins cat /var/jenkins_home/secrets/initialAdminPassword
 #
-#  Credentials:
-#    Copy credentials.env to credentials.env.local and fill in real values.
-#    NEVER commit credentials.env.local.
+#  Staging:
+#    docker-compose --profile staging up -d
 # =============================================================================
 
-version: '3.9'
-
-# ── Shared network ────────────────────────────────────────────────────────────
 networks:
   trust-devops-net:
     driver: bridge
 
-# ── Named volumes for persistence ─────────────────────────────────────────────
 volumes:
   jenkins-home:
-    driver: local
-  jenkins-docker-certs:
     driver: local
   app-logs:
     driver: local
 
-# =============================================================================
-#  SERVICES
-# =============================================================================
 services:
 
   # ── Jenkins ────────────────────────────────────────────────────────────────
+  # Built from jenkins.Dockerfile — includes Docker CLI + Python3
   jenkins:
-    image: jenkins/jenkins:lts-jdk17
+    build:
+      context: .
+      dockerfile: jenkins.Dockerfile
+    image: trust-devops-jenkins:latest
     container_name: jenkins
     restart: unless-stopped
 
-    # Expose Jenkins UI and agent port
+    # NOTE: user: root is intentional for local dev so Jenkins can access
+    # the Docker socket (/var/run/docker.sock). Remove for production and
+    # instead match the docker group GID between host and container.
+    user: root
+
     ports:
       - "8080:8080"     # Jenkins Web UI
-      - "50000:50000"   # Jenkins agent JNLP port
+      - "50000:50000"   # Jenkins inbound agent port
 
-    # Load non-secret env vars (secrets managed via Jenkins Credentials Store)
     environment:
-      - JAVA_OPTS=-Djenkins.install.runSetupWizard=false
-      - JENKINS_OPTS=--prefix=/jenkins
+      - JAVA_OPTS=-Djenkins.install.runSetupWizard=true
 
     volumes:
-      # Persist Jenkins data (jobs, plugins, credentials)
       - jenkins-home:/var/jenkins_home
-      # Mount Docker socket so Jenkins can run Docker commands
+      # Mount Docker socket so Jenkins can build and run containers
       - /var/run/docker.sock:/var/run/docker.sock
-      # Share Docker certs for TLS (if using Docker-in-Docker)
-      - jenkins-docker-certs:/certs/client:ro
 
     networks:
       - trust-devops-net
 
-    # Jenkins needs Docker CLI on the agent — install it post-start
-    # In production, use a custom Jenkins image with Docker pre-installed:
-    #   FROM jenkins/jenkins:lts-jdk17
-    #   USER root
-    #   RUN apt-get update && apt-get install -y docker.io
-    #   USER jenkins
-    entrypoint: >
-      sh -c "
-        apt-get update -qq && apt-get install -y docker.io -qq 2>/dev/null || true;
-        /usr/bin/tini -- /usr/local/bin/jenkins.sh
-      "
-
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8080/login"]
+      test: ["CMD", "curl", "-sf", "http://localhost:8080/login"]
       interval: 30s
       timeout: 10s
       retries: 5
-      start_period: 60s
-
-    labels:
-      com.trust-devops.role: "ci-cd"
-      com.trust-devops.service: "jenkins"
+      start_period: 90s
 
 
   # ── Trust Engine App — Production ─────────────────────────────────────────
@@ -102,41 +79,34 @@ services:
     container_name: trust-devops-prod
     restart: unless-stopped
 
-    # Inject credentials at runtime — NEVER bake into image
+    # credentials.env contains template values — safe to commit.
+    # For real secrets, copy to credentials.env.local (git-ignored) and
+    # add it here as a second env_file line:
+    #   - credentials.env.local
     env_file:
-      - credentials.env          # template defaults (safe)
-      # Uncomment below to override with real secrets:
-      # - credentials.env.local
+      - credentials.env
 
     environment:
       - APP_ENV=production
       - LOG_LEVEL=INFO
 
     volumes:
-      # Persist audit logs
       - app-logs:/var/log/trust-engine
 
     networks:
       - trust-devops-net
 
-    depends_on:
-      - jenkins
-
+    # Healthcheck: run a quick trust evaluation to verify the engine works
     healthcheck:
-      test: >
-        python -c "
-        from trust_engine import evaluate_trust;
-        r = evaluate_trust({'user_role':'admin','location':'office','device_status':'secure','time_context':'working_hours','network_condition':'corporate_lan'});
-        assert r['trust_score'] > 0
-        "
+      test:
+        - "CMD"
+        - "python3"
+        - "-c"
+        - "from trust_engine import evaluate_trust; r = evaluate_trust({'user_role':'admin','location':'office','device_status':'secure','time_context':'working_hours','network_condition':'corporate_lan'}); assert r['trust_score'] > 0"
       interval: 30s
       timeout: 10s
       retries: 3
-      start_period: 10s
-
-    labels:
-      com.trust-devops.role: "app"
-      com.trust-devops.env: "production"
+      start_period: 15s
 
 
   # ── Trust Engine App — Staging ─────────────────────────────────────────────
@@ -155,7 +125,6 @@ services:
     environment:
       - APP_ENV=staging
       - LOG_LEVEL=DEBUG
-      # Override trust context for staging (less strict)
       - DEPLOYER_ROLE=developer
       - DEPLOY_LOCATION=office
       - DEVICE_STATUS=partially_secure
@@ -167,14 +136,7 @@ services:
     networks:
       - trust-devops-net
 
-    depends_on:
-      - jenkins
-
+    # Start only when explicitly requested:
+    #   docker-compose --profile staging up -d
     profiles:
-      # Only start staging when explicitly requested:
-      # docker-compose --profile staging up -d
       - staging
-
-    labels:
-      com.trust-devops.role: "app"
-      com.trust-devops.env: "staging"

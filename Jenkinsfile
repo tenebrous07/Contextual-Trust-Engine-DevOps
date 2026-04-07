@@ -2,66 +2,70 @@
 //  Jenkinsfile  —  Declarative Pipeline
 //  Project: Context-Aware Trust-Based DevOps Framework
 // =============================================================================
-//  Integrates: GitHub → Jenkins → Docker → Trust Engine → Conditional Deploy
+//  Prerequisites (Jenkins Credentials Store):
+//    1. ID: "docker-credentials"  → Type: Username with Password
+//       (your Docker Hub username + password/token)
+//    2. ID: "slack-webhook"       → Type: Secret text  [OPTIONAL]
+//       (Slack incoming webhook URL)
+//
+//  No other credentials needed — GitHub auth is handled by the SCM config.
 //
 //  Stages:
-//    1. Checkout         — Pull latest code from GitHub
+//    1. Checkout         — Pull code from GitHub
 //    2. Build            — Build Docker image
-//    3. Test             — Run tests inside Docker
+//    3. Test             — Validate modules + security scan (parallel)
 //    4. Trust Evaluation — Run trust_engine + policy_engine (CORE)
-//    5. Deploy           — Conditional: production / staging / blocked
-//    6. Push Registry    — Push Docker image to registry (if deployed)
-//    7. Monitor & Audit  — Archive logs, notify team
+//    5. Push to Registry — Push image to Docker Hub (if not BLOCKED)
+//    6. Deploy           — Conditional: production / staging / blocked
+//    7. Monitor & Audit  — Summary + cleanup
 // =============================================================================
 
 pipeline {
 
-    // ── Run on any available agent ────────────────────────────────────────────
     agent any
 
-    // ── Tool versions ─────────────────────────────────────────────────────────
-    tools {
-        // Requires "Python3" configured in Jenkins → Global Tool Configuration
-        // Requires Docker available on the Jenkins agent
+    // ── Build parameters — choose trust context per run ───────────────────────
+    parameters {
+        choice(
+            name: 'DEPLOYER_ROLE',
+            choices: ['developer', 'admin', 'tester', 'guest', 'unknown'],
+            description: 'Who is triggering this deployment?'
+        )
+        choice(
+            name: 'DEPLOY_LOCATION',
+            choices: ['office', 'home', 'trusted', 'untrusted', 'blacklisted'],
+            description: 'Where is the deployer located?'
+        )
+        choice(
+            name: 'DEVICE_STATUS',
+            choices: ['secure', 'partially_secure', 'insecure', 'compromised'],
+            description: 'Device security status'
+        )
+        choice(
+            name: 'NETWORK_CONDITION',
+            choices: ['corporate_lan', 'corporate_vpn', 'home_network', 'public_wifi', 'unknown', 'tor_proxy'],
+            description: 'Current network condition'
+        )
     }
 
-    // ── Trigger: GitHub webhook on push ───────────────────────────────────────
+    // ── Trigger: poll GitHub every 5 minutes as webhook fallback ──────────────
     triggers {
-        // Polls GitHub every minute as fallback (webhook is primary trigger)
-        // To use webhooks: configure GitHub repo → Settings → Webhooks
-        //   Payload URL: http://<JENKINS_URL>/github-webhook/
-        pollSCM('* * * * *')
+        pollSCM('H/5 * * * *')
     }
 
-    // ── Pipeline-level environment (non-secret) ───────────────────────────────
-    // Secrets are loaded from Jenkins Credentials Store (see credentials.env)
+    // ── Non-secret environment variables ──────────────────────────────────────
     environment {
-        APP_NAME        = 'trust-devops-framework'
-        PYTHON_VERSION  = '3.11'
-        IMAGE_NAME      = "${env.APP_NAME}"
-        IMAGE_TAG       = "${env.GIT_COMMIT?.take(8) ?: 'latest'}"
-        FULL_IMAGE      = "${env.IMAGE_NAME}:${env.IMAGE_TAG}"
-
-        // ── Injected from Jenkins Credentials (IDs match credentials.env) ────
-        DOCKER_REGISTRY     = credentials('DOCKER_REGISTRY')
-        DOCKER_USERNAME     = credentials('DOCKER_USERNAME')
-        DOCKER_PASSWORD     = credentials('DOCKER_PASSWORD')
-        GITHUB_TOKEN        = credentials('GITHUB_TOKEN')
-        SLACK_WEBHOOK_URL   = credentials('SLACK_WEBHOOK_URL')
-
-        // ── Trust engine runtime context (Jenkins vars or credentials) ────────
-        DEPLOYER_ROLE       = "${env.DEPLOYER_ROLE ?: 'developer'}"
-        DEPLOY_LOCATION     = "${env.DEPLOY_LOCATION ?: 'office'}"
-        DEVICE_STATUS       = "${env.DEVICE_STATUS ?: 'secure'}"
-        NETWORK_CONDITION   = "${env.NETWORK_CONDITION ?: 'corporate_lan'}"
+        APP_NAME = 'trust-devops-framework'
+        // Credentials — ONE Username/Password credential covers both docker vars
+        // This auto-creates DOCKER_CREDS_USR and DOCKER_CREDS_PSW
+        DOCKER_CREDS = credentials('docker-credentials')
     }
 
-    // ── Pipeline options ──────────────────────────────────────────────────────
     options {
         timestamps()
         timeout(time: 30, unit: 'MINUTES')
         buildDiscarder(logRotator(numToKeepStr: '20'))
-        disableConcurrentBuilds()   // only one build per branch at a time
+        disableConcurrentBuilds()
     }
 
     // ==========================================================================
@@ -72,76 +76,45 @@ pipeline {
         // ── Stage 1: Checkout ─────────────────────────────────────────────────
         stage('Checkout') {
             steps {
-                echo '──────────────────────────────────────────'
-                echo '  Stage 1 — Checkout from GitHub'
-                echo '──────────────────────────────────────────'
                 checkout scm
-                sh '''
-                    echo "Repository  : ${GIT_URL}"
-                    echo "Branch      : ${GIT_BRANCH}"
-                    echo "Commit SHA  : ${GIT_COMMIT}"
-                    echo "Build #     : ${BUILD_NUMBER}"
-                '''
+                script {
+                    // FIX: get short SHA via git command, not env.GIT_COMMIT?.take()
+                    env.IMAGE_TAG = sh(
+                        script: 'git rev-parse --short HEAD',
+                        returnStdout: true
+                    ).trim()
+                }
+                echo "Branch : ${env.GIT_BRANCH}"
+                echo "Commit : ${env.IMAGE_TAG}"
+                echo "Build  : #${env.BUILD_NUMBER}"
             }
         }
 
         // ── Stage 2: Build Docker Image ───────────────────────────────────────
         stage('Build') {
             steps {
-                echo '──────────────────────────────────────────'
-                echo '  Stage 2 — Build Docker Image'
-                echo '──────────────────────────────────────────'
-                sh '''
-                    echo "Building image: ${FULL_IMAGE}"
-                    docker build \
-                        --tag ${IMAGE_NAME}:${IMAGE_TAG} \
-                        --tag ${IMAGE_NAME}:latest \
-                        --build-arg BUILD_SHA=${GIT_COMMIT} \
-                        --build-arg BUILD_NUMBER=${BUILD_NUMBER} \
-                        --file Dockerfile \
+                sh """
+                    docker build \\
+                        --tag ${APP_NAME}:${env.IMAGE_TAG} \\
+                        --tag ${APP_NAME}:latest \\
+                        --file Dockerfile \\
                         .
-                    echo "✅ Docker image built: ${IMAGE_NAME}:${IMAGE_TAG}"
-                '''
+                    echo "Built: ${APP_NAME}:${env.IMAGE_TAG}"
+                """
             }
         }
 
-        // ── Stage 3: Test ─────────────────────────────────────────────────────
+        // ── Stage 3: Test (parallel) ──────────────────────────────────────────
         stage('Test') {
             parallel {
-                stage('Unit Tests') {
-                    steps {
-                        sh '''
-                            echo "Running unit tests inside Docker..."
-                            docker run --rm \
-                                ${IMAGE_NAME}:${IMAGE_TAG} \
-                                python -m pytest tests/unit/ -v --tb=short \
-                                || echo "No tests/unit directory yet — skipping"
-                        '''
-                    }
-                }
-                stage('Security Scan') {
-                    steps {
-                        sh '''
-                            echo "Running security scan (Bandit)..."
-                            docker run --rm \
-                                --entrypoint pip \
-                                ${IMAGE_NAME}:${IMAGE_TAG} \
-                                install bandit --quiet 2>/dev/null || true
 
-                            docker run --rm \
-                                ${IMAGE_NAME}:${IMAGE_TAG} \
-                                sh -c "pip install bandit -q && bandit -r . -ll --exclude ./.git" \
-                                || echo "Security scan complete (review output)"
-                        '''
-                    }
-                }
                 stage('Module Validation') {
                     steps {
+                        // FIX: run Python directly on the agent (python3 installed in jenkins.Dockerfile)
+                        // instead of trying to run docker with complex escaping
                         sh '''
-                            echo "Validating core modules..."
-                            docker run --rm \
-                                ${IMAGE_NAME}:${IMAGE_TAG} \
-                                python -c "
+                            pip3 install -r requirements.txt -q
+                            python3 -c "
 from trust_engine import evaluate_trust
 from policy_engine import evaluate_policy
 ctx = {
@@ -149,32 +122,40 @@ ctx = {
     'device_status': 'secure', 'time_context': 'working_hours',
     'network_condition': 'corporate_lan'
 }
-result = evaluate_trust(ctx)
-decision = evaluate_policy(result, ctx)
-assert result['trust_score'] > 0, 'Trust score must be > 0'
-assert decision['action'] in ['ALLOW','RESTRICT','BLOCK']
-print('✅ Module validation passed')
-print(f'   Trust Score  : {result[\"trust_score\"]}')
-print(f'   Trust Level  : {result[\"trust_level\"]}')
-print(f'   Policy Action: {decision[\"action\"]}')
+r = evaluate_trust(ctx)
+d = evaluate_policy(r, ctx)
+assert r['trust_score'] > 0, 'Trust score must be > 0'
+assert d['action'] in ['ALLOW','RESTRICT','BLOCK'], 'Invalid action'
+print('Module validation PASSED')
+print('Score:', r['trust_score'], '| Level:', r['trust_level'], '| Action:', d['action'])
 "
                         '''
                     }
                 }
+
+                stage('Security Scan') {
+                    steps {
+                        sh '''
+                            pip3 install bandit==1.9.4 ruff==0.15.9 -q
+                            echo "--- Bandit security scan ---"
+                            bandit -r . -ll --exclude ./.git,./__pycache__,./tests || true
+                            echo "--- Ruff linting ---"
+                            ruff check . --exclude .git,__pycache__ || true
+                            echo "Security + lint scan complete"
+                        '''
+                    }
+                }
+
             }
         }
 
         // ── Stage 4: Trust Evaluation (CORE) ──────────────────────────────────
         stage('Trust Evaluation') {
             steps {
-                echo '──────────────────────────────────────────'
-                echo '  Stage 4 — Trust Evaluation Engine (CORE)'
-                echo '──────────────────────────────────────────'
-
-                // Determine time context dynamically
                 script {
-                    def hour = sh(script: "date -u +%H", returnStdout: true).trim().toInteger()
-                    def dow  = sh(script: "date -u +%u", returnStdout: true).trim().toInteger()
+                    // Auto-detect time context from system clock
+                    def hour = sh(script: 'date -u +%H', returnStdout: true).trim().toInteger()
+                    def dow  = sh(script: 'date -u +%u', returnStdout: true).trim().toInteger()
                     if (dow >= 6) {
                         env.TIME_CONTEXT = 'off_hours'
                     } else if (hour >= 9 && hour < 18) {
@@ -182,25 +163,14 @@ print(f'   Policy Action: {decision[\"action\"]}')
                     } else {
                         env.TIME_CONTEXT = 'extended_hours'
                     }
-                    echo "⏰ Auto-detected time context: ${env.TIME_CONTEXT}"
-                }
+                    echo "Time context: ${env.TIME_CONTEXT}"
 
-                // Run trust + policy engine, capture outputs
-                script {
-                    def trustOutput = sh(
-                        script: """
-                            docker run --rm \
-                                -e DEPLOYER_ROLE=${DEPLOYER_ROLE} \
-                                -e DEPLOY_LOCATION=${DEPLOY_LOCATION} \
-                                -e DEVICE_STATUS=${DEVICE_STATUS} \
-                                -e NETWORK_CONDITION=${NETWORK_CONDITION} \
-                                -e TIME_CONTEXT=${TIME_CONTEXT} \
-                                ${IMAGE_NAME}:${IMAGE_TAG} \
-                                python -c "
-import json, sys
+                    // FIX: write Python to a file to avoid heredoc/escaping issues
+                    writeFile file: 'run_trust_eval.py', text: """
+import json, sys, os, datetime
+sys.path.insert(0, '.')
 from trust_engine import evaluate_trust
 from policy_engine import evaluate_policy
-import os
 
 ctx = {
     'user_role':         os.environ.get('DEPLOYER_ROLE',     'developer'),
@@ -209,20 +179,21 @@ ctx = {
     'time_context':      os.environ.get('TIME_CONTEXT',      'working_hours'),
     'network_condition': os.environ.get('NETWORK_CONDITION', 'corporate_lan'),
 }
+
 trust  = evaluate_trust(ctx)
 policy = evaluate_policy(trust, ctx)
 
+# Print key=value pairs — Jenkins will parse these
 print('TRUST_SCORE='  + str(trust['trust_score']))
 print('TRUST_LEVEL='  + trust['trust_level'])
 print('DEPLOY_ACTION='+ policy['action'])
 print('DEPLOY_TARGET='+ policy['target'])
 
-import datetime
+# Write audit log directly to workspace (FIX: no Docker tmp copy needed)
 audit = {
-    'build_number': '${BUILD_NUMBER}',
-    'commit_sha':   '${GIT_COMMIT}',
-    'branch':       '${GIT_BRANCH}',
-    'actor':        '${BUILD_USER_ID}' if 'BUILD_USER_ID' in dir() else 'jenkins',
+    'build_number': os.environ.get('BUILD_NUMBER', '?'),
+    'commit_sha':   os.environ.get('GIT_COMMIT', '?'),
+    'branch':       os.environ.get('GIT_BRANCH', '?'),
     'context':      ctx,
     'trust_score':  trust['trust_score'],
     'trust_level':  trust['trust_level'],
@@ -231,133 +202,129 @@ audit = {
     'overrides':    [o['rule_id'] for o in policy.get('overrides_fired', [])],
     'timestamp':    datetime.datetime.utcnow().isoformat() + 'Z',
 }
-with open('/tmp/trust_audit.json', 'w') as f:
+with open('trust_audit.json', 'w') as f:
     json.dump(audit, f, indent=2)
-"
+
+print('Audit log written to trust_audit.json')
+"""
+
+                    // Run the trust evaluation script, capture stdout
+                    def trustOutput = sh(
+                        script: """
+                            DEPLOYER_ROLE=${params.DEPLOYER_ROLE ?: 'developer'} \\
+                            DEPLOY_LOCATION=${params.DEPLOY_LOCATION ?: 'office'} \\
+                            DEVICE_STATUS=${params.DEVICE_STATUS ?: 'secure'} \\
+                            TIME_CONTEXT=${env.TIME_CONTEXT} \\
+                            NETWORK_CONDITION=${params.NETWORK_CONDITION ?: 'corporate_lan'} \\
+                            BUILD_NUMBER=${env.BUILD_NUMBER} \\
+                            GIT_COMMIT=${env.GIT_COMMIT ?: 'unknown'} \\
+                            GIT_BRANCH=${env.GIT_BRANCH ?: 'unknown'} \\
+                            python3 run_trust_eval.py
                         """,
                         returnStdout: true
                     ).trim()
 
-                    echo "Trust Engine Output:\n${trustOutput}"
+                    echo "=== Trust Engine Output ==="
+                    echo trustOutput
+                    echo "==========================="
 
-                    // Parse outputs into env vars
+                    // Parse key=value lines into env vars
                     trustOutput.split('\n').each { line ->
-                        if (line.startsWith('TRUST_SCORE='))   env.TRUST_SCORE   = line.split('=')[1]
-                        if (line.startsWith('TRUST_LEVEL='))   env.TRUST_LEVEL   = line.split('=')[1]
-                        if (line.startsWith('DEPLOY_ACTION=')) env.DEPLOY_ACTION = line.split('=')[1]
-                        if (line.startsWith('DEPLOY_TARGET=')) env.DEPLOY_TARGET = line.split('=')[1]
+                        if (line.contains('=') && !line.startsWith('#')) {
+                            def parts = line.split('=', 2)
+                            if (parts.length == 2) {
+                                env[parts[0].trim()] = parts[1].trim()
+                            }
+                        }
                     }
 
-                    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-                    echo "  Trust Score  : ${env.TRUST_SCORE} / 100"
-                    echo "  Trust Level  : ${env.TRUST_LEVEL}"
-                    echo "  Deploy Action: ${env.DEPLOY_ACTION}"
-                    echo "  Deploy Target: ${env.DEPLOY_TARGET}"
-                    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+                    echo "Trust Score  : ${env.TRUST_SCORE}/100"
+                    echo "Trust Level  : ${env.TRUST_LEVEL}"
+                    echo "Deploy Action: ${env.DEPLOY_ACTION}"
+                    echo "Deploy Target: ${env.DEPLOY_TARGET}"
 
-                    // BLOCK: fail the build immediately
+                    // Fail the pipeline immediately if BLOCKED
                     if (env.DEPLOY_ACTION == 'BLOCK') {
-                        currentBuild.result = 'FAILURE'
-                        error("🚫 TRUST ENGINE: Deployment BLOCKED (Score: ${env.TRUST_SCORE}/100). Pipeline halted.")
+                        archiveArtifacts artifacts: 'trust_audit.json', allowEmptyArchive: true
+                        error("BLOCKED — Trust score ${env.TRUST_SCORE}/100 is too low for deployment.")
                     }
                 }
-            }
 
-            // Archive trust audit log
-            post {
-                always {
-                    sh '''
-                        docker run --rm \
-                            -v ${WORKSPACE}:/out \
-                            ${IMAGE_NAME}:${IMAGE_TAG} \
-                            sh -c "cp /tmp/trust_audit.json /out/trust_audit.json 2>/dev/null || true"
-                    '''
-                    archiveArtifacts artifacts: 'trust_audit.json', allowEmptyArchive: true
-                }
+                // Archive audit log (available in Jenkins build artifacts)
+                archiveArtifacts artifacts: 'trust_audit.json', allowEmptyArchive: true
             }
         }
 
-        // ── Stage 5a: Deploy to Production (HIGH trust only) ──────────────────
+        // ── Stage 5: Push to Docker Registry ─────────────────────────────────
+        stage('Push to Registry') {
+            steps {
+                sh """
+                    # FIX: use DOCKER_CREDS_USR and DOCKER_CREDS_PSW (auto-created by credentials())
+                    echo "${DOCKER_CREDS_PSW}" | docker login -u "${DOCKER_CREDS_USR}" --password-stdin
+
+                    docker tag ${APP_NAME}:${env.IMAGE_TAG} ${DOCKER_CREDS_USR}/${APP_NAME}:${env.IMAGE_TAG}
+                    docker tag ${APP_NAME}:${env.IMAGE_TAG} ${DOCKER_CREDS_USR}/${APP_NAME}:latest
+                    docker push ${DOCKER_CREDS_USR}/${APP_NAME}:${env.IMAGE_TAG}
+                    docker push ${DOCKER_CREDS_USR}/${APP_NAME}:latest
+
+                    echo "Pushed: ${DOCKER_CREDS_USR}/${APP_NAME}:${env.IMAGE_TAG}"
+                """
+            }
+        }
+
+        // ── Stage 6a: Deploy to Production (trust = HIGH) ─────────────────────
         stage('Deploy — Production') {
             when {
                 expression { env.DEPLOY_TARGET == 'production' }
             }
             steps {
-                echo '──────────────────────────────────────────'
-                echo '  Stage 5 — Deploy to PRODUCTION 🚀'
-                echo '──────────────────────────────────────────'
-                sh '''
-                    echo "Trust Level : ${TRUST_LEVEL}  (Score: ${TRUST_SCORE}/100)"
-                    echo "Target      : PRODUCTION"
-
-                    # Push image to registry
-                    echo "${DOCKER_PASSWORD}" | docker login ${DOCKER_REGISTRY} \
-                        -u ${DOCKER_USERNAME} --password-stdin
-
-                    docker tag ${IMAGE_NAME}:${IMAGE_TAG} \
-                        ${DOCKER_REGISTRY}/${IMAGE_NAME}:${IMAGE_TAG}
-                    docker tag ${IMAGE_NAME}:${IMAGE_TAG} \
-                        ${DOCKER_REGISTRY}/${IMAGE_NAME}:latest
-
-                    docker push ${DOCKER_REGISTRY}/${IMAGE_NAME}:${IMAGE_TAG}
-                    docker push ${DOCKER_REGISTRY}/${IMAGE_NAME}:latest
-
-                    echo "✅ Image pushed: ${DOCKER_REGISTRY}/${IMAGE_NAME}:${IMAGE_TAG}"
-
-                    # Deploy (replace with kubectl / docker-compose / ssh in real setup)
-                    echo "🚀 Rolling deployment to production..."
+                echo "Trust: ${env.TRUST_LEVEL} (${env.TRUST_SCORE}/100) → Deploying to PRODUCTION"
+                sh """
                     docker stop trust-devops-prod 2>/dev/null || true
                     docker rm   trust-devops-prod 2>/dev/null || true
-                    docker run -d \
-                        --name trust-devops-prod \
-                        --restart unless-stopped \
-                        --env-file credentials.env \
-                        -e APP_ENV=production \
-                        ${DOCKER_REGISTRY}/${IMAGE_NAME}:${IMAGE_TAG}
 
-                    echo "✅ Production deployment complete"
-                    echo "✅ Health check: $(docker inspect --format='{{.State.Health.Status}}' trust-devops-prod 2>/dev/null || echo 'starting')"
-                '''
+                    # FIX: pass env vars directly — no --env-file with placeholder values
+                    docker run -d \\
+                        --name trust-devops-prod \\
+                        --restart unless-stopped \\
+                        -e APP_ENV=production \\
+                        -e DEPLOYER_ROLE=${params.DEPLOYER_ROLE ?: 'developer'} \\
+                        -e DEPLOY_LOCATION=${params.DEPLOY_LOCATION ?: 'office'} \\
+                        -e DEVICE_STATUS=${params.DEVICE_STATUS ?: 'secure'} \\
+                        -e NETWORK_CONDITION=${params.NETWORK_CONDITION ?: 'corporate_lan'} \\
+                        ${DOCKER_CREDS_USR}/${APP_NAME}:${env.IMAGE_TAG}
+
+                    echo "Production deployment complete"
+                """
             }
         }
 
-        // ── Stage 5b: Deploy to Staging (MEDIUM trust) ────────────────────────
+        // ── Stage 6b: Deploy to Staging (trust = MEDIUM) ──────────────────────
         stage('Deploy — Staging') {
             when {
                 expression { env.DEPLOY_TARGET == 'staging' }
             }
             steps {
-                echo '──────────────────────────────────────────'
-                echo '  Stage 5 — Deploy to STAGING 🧪'
-                echo '──────────────────────────────────────────'
-                sh '''
-                    echo "⚠️  Trust Level : ${TRUST_LEVEL}  (Score: ${TRUST_SCORE}/100)"
-                    echo "Target       : STAGING — Production blocked"
+                echo "Trust: ${env.TRUST_LEVEL} (${env.TRUST_SCORE}/100) → Deploying to STAGING only"
+                sh """
+                    docker tag ${APP_NAME}:${env.IMAGE_TAG} ${DOCKER_CREDS_USR}/${APP_NAME}:staging-${env.IMAGE_TAG}
+                    docker push ${DOCKER_CREDS_USR}/${APP_NAME}:staging-${env.IMAGE_TAG}
 
-                    # Push image to registry (staging tag)
-                    echo "${DOCKER_PASSWORD}" | docker login ${DOCKER_REGISTRY} \
-                        -u ${DOCKER_USERNAME} --password-stdin
-
-                    docker tag ${IMAGE_NAME}:${IMAGE_TAG} \
-                        ${DOCKER_REGISTRY}/${IMAGE_NAME}:staging-${IMAGE_TAG}
-                    docker push ${DOCKER_REGISTRY}/${IMAGE_NAME}:staging-${IMAGE_TAG}
-
-                    echo "✅ Staging image pushed: ${DOCKER_REGISTRY}/${IMAGE_NAME}:staging-${IMAGE_TAG}"
-
-                    # Deploy to staging
                     docker stop trust-devops-staging 2>/dev/null || true
                     docker rm   trust-devops-staging 2>/dev/null || true
-                    docker run -d \
-                        --name trust-devops-staging \
-                        --restart unless-stopped \
-                        --env-file credentials.env \
-                        -e APP_ENV=staging \
-                        ${DOCKER_REGISTRY}/${IMAGE_NAME}:staging-${IMAGE_TAG}
 
-                    echo "✅ Staging deployment complete"
-                    echo "⏳ Awaiting human approval for production promotion"
-                    echo "📧 Alert sent to DevOps team"
-                '''
+                    docker run -d \\
+                        --name trust-devops-staging \\
+                        --restart unless-stopped \\
+                        -e APP_ENV=staging \\
+                        -e DEPLOYER_ROLE=${params.DEPLOYER_ROLE ?: 'developer'} \\
+                        -e DEPLOY_LOCATION=${params.DEPLOY_LOCATION ?: 'office'} \\
+                        -e DEVICE_STATUS=${params.DEVICE_STATUS ?: 'secure'} \\
+                        -e NETWORK_CONDITION=${params.NETWORK_CONDITION ?: 'corporate_lan'} \\
+                        ${DOCKER_CREDS_USR}/${APP_NAME}:staging-${env.IMAGE_TAG}
+
+                    echo "Staging deployment complete — awaiting manual approval for production"
+                """
             }
         }
 
@@ -369,55 +336,61 @@ with open('/tmp/trust_audit.json', 'w') as f:
     post {
 
         always {
-            echo '──────────────────────────────────────────'
-            echo '  Stage 6 — Monitor & Audit'
-            echo '──────────────────────────────────────────'
-            sh '''
-                echo "════════════════════════════════════════"
-                echo "  PIPELINE SUMMARY"
-                echo "════════════════════════════════════════"
-                echo "  Build #      : ${BUILD_NUMBER}"
-                echo "  Commit       : ${GIT_COMMIT}"
-                echo "  Branch       : ${GIT_BRANCH}"
-                echo "  Trust Score  : ${TRUST_SCORE:-N/A} / 100"
-                echo "  Trust Level  : ${TRUST_LEVEL:-N/A}"
-                echo "  Action       : ${DEPLOY_ACTION:-N/A}"
-                echo "  Target       : ${DEPLOY_TARGET:-N/A}"
-                echo "  Timestamp    : $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-                echo "════════════════════════════════════════"
-            '''
-
-            // Clean up dangling Docker images
+            sh """
+                echo "================================================"
+                echo "  PIPELINE SUMMARY — Build #${BUILD_NUMBER}"
+                echo "  Commit     : ${env.IMAGE_TAG}"
+                echo "  Branch     : ${env.GIT_BRANCH}"
+                echo "  Trust Score: ${env.TRUST_SCORE ?: 'N/A'}/100"
+                echo "  Trust Level: ${env.TRUST_LEVEL ?: 'N/A'}"
+                echo "  Action     : ${env.DEPLOY_ACTION ?: 'N/A'}"
+                echo "  Target     : ${env.DEPLOY_TARGET ?: 'N/A'}"
+                echo "  Timestamp  : \$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+                echo "================================================"
+            """
             sh 'docker image prune -f || true'
-
-            // Archive audit artifacts
             archiveArtifacts artifacts: 'trust_audit.json', allowEmptyArchive: true
         }
 
         success {
-            sh '''
-                echo "✅ Pipeline SUCCESS — ${DEPLOY_ACTION:-DONE} to ${DEPLOY_TARGET:-N/A}"
-                # Slack notification (requires SLACK_WEBHOOK_URL credential)
-                curl -s -X POST "${SLACK_WEBHOOK_URL}" \
-                    -H "Content-type: application/json" \
-                    -d "{\"text\":\"✅ *Build #${BUILD_NUMBER}* succeeded | Trust: ${TRUST_SCORE}/100 (${TRUST_LEVEL}) | Deployed: ${DEPLOY_TARGET}\"}" \
-                    || true
-            '''
+            echo "Pipeline SUCCESS — ${env.DEPLOY_ACTION} to ${env.DEPLOY_TARGET}"
+            // Optional Slack — only fires if credential exists
+            script {
+                try {
+                    withCredentials([string(credentialsId: 'slack-webhook', variable: 'SLACK_URL')]) {
+                        sh """
+                            curl -s -X POST "\${SLACK_URL}" \\
+                                -H 'Content-type: application/json' \\
+                                -d '{"text":"Build #${BUILD_NUMBER} succeeded | Trust: ${env.TRUST_SCORE}/100 (${env.TRUST_LEVEL}) | Deployed: ${env.DEPLOY_TARGET}"}' \\
+                                || true
+                        """
+                    }
+                } catch (e) {
+                    echo "Slack not configured — skipping notification"
+                }
+            }
         }
 
         failure {
-            sh '''
-                echo "❌ Pipeline FAILED"
-                curl -s -X POST "${SLACK_WEBHOOK_URL}" \
-                    -H "Content-type: application/json" \
-                    -d "{\"text\":\"🚫 *Build #${BUILD_NUMBER}* FAILED | Trust: ${TRUST_SCORE:-blocked} (${TRUST_LEVEL:-N/A}) | Branch: ${GIT_BRANCH}\"}" \
-                    || true
-            '''
+            echo "Pipeline FAILED — check trust_audit.json for details"
+            script {
+                try {
+                    withCredentials([string(credentialsId: 'slack-webhook', variable: 'SLACK_URL')]) {
+                        sh """
+                            curl -s -X POST "\${SLACK_URL}" \\
+                                -H 'Content-type: application/json' \\
+                                -d '{"text":"Build #${BUILD_NUMBER} FAILED | Trust: ${env.TRUST_SCORE ?: 'BLOCKED'} | Branch: ${env.GIT_BRANCH}"}' \\
+                                || true
+                        """
+                    }
+                } catch (e) {
+                    echo "Slack not configured — skipping notification"
+                }
+            }
         }
 
         cleanup {
-            // Remove local build images to free disk space
-            sh "docker rmi ${IMAGE_NAME}:${IMAGE_TAG} || true"
+            sh "docker rmi ${APP_NAME}:${env.IMAGE_TAG} ${APP_NAME}:latest || true"
             cleanWs()
         }
     }

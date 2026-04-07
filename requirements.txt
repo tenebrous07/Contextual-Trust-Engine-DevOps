@@ -1,23 +1,24 @@
 # =============================================================================
 #  requirements.txt
 #  Project: Context-Aware Trust-Based DevOps Framework
+#  Last updated: April 2026 — all packages pinned to latest stable versions
 # =============================================================================
 #  Install:  pip install -r requirements.txt
 #  Docker:   COPY requirements.txt . && pip install --no-cache-dir -r requirements.txt
 # =============================================================================
 
-# ── Core (used by trust_engine.py and policy_engine.py) ──────────────────────
-python-dateutil>=2.9.0      # UTC timestamp parsing helpers
+# ── Core runtime (trust_engine.py + policy_engine.py) ────────────────────────
+python-dateutil==2.9.0.post0    # UTC timestamp parsing — latest stable
 
-# ── Testing ────────────────────────────────────────────────────────────────────
-pytest>=8.0.0               # test runner
-pytest-cov>=5.0.0           # coverage reporting
+# ── HTTP / Notifications (Slack, PagerDuty webhooks) ─────────────────────────
+requests==2.33.1                # latest stable (Mar 2026)
+
+# ── Testing ───────────────────────────────────────────────────────────────────
+pytest==9.0.2                   # latest stable (Dec 2025)
+pytest-cov==7.1.0               # latest stable (Mar 2026)
 
 # ── Security scanning ─────────────────────────────────────────────────────────
-bandit>=1.7.0               # static security analysis (used in Jenkins Stage 3)
+bandit==1.9.4                   # latest stable (Feb 2026)
 
-# ── Notifications / integrations (optional, used by policy_engine alerts) ─────
-requests>=2.31.0            # HTTP requests for Slack/PagerDuty webhooks
-
-# ── Linting / code quality ────────────────────────────────────────────────────
-flake8>=7.0.0               # PEP 8 linting
+# ── Linting / formatting (ruff replaces flake8 — 150x faster, Rust-based) ────
+ruff==0.15.9                    # latest stable (Apr 2026) — replaces flake8
