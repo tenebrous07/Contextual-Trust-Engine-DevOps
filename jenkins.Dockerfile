@@ -27,5 +27,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # via the mounted socket /var/run/docker.sock
 RUN usermod -aG docker jenkins
 
+# FIX: PEP 668 — modern Debian marks the system Python as "externally managed".
+# Without this, any `pip3 install` in the Jenkinsfile fails with:
+#   "error: externally-managed-environment"
+# Setting this env var tells pip it's allowed to install into the system Python.
+ENV PIP_BREAK_SYSTEM_PACKAGES=1
+
 # Switch back to jenkins user
 USER jenkins

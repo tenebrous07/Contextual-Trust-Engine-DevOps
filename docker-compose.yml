@@ -65,6 +65,9 @@ services:
       # paths on your Mac host filesystem.
       # Repository URL to use in Jenkins job: file:///workspace/source
       - .:/workspace/source:ro
+      # FIX: Mount init scripts so Jenkins auto-configures on every startup.
+      # These run before Jenkins fully initialises — no manual job setup needed.
+      - ./init.groovy.d:/var/jenkins_home/init.groovy.d
 
     networks:
       - trust-devops-net
