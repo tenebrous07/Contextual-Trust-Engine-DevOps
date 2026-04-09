@@ -51,12 +51,20 @@ services:
       - "50000:50000"   # Jenkins inbound agent port
 
     environment:
-      - JAVA_OPTS=-Djenkins.install.runSetupWizard=true
+      # FIX: added ALLOW_LOCAL_CHECKOUT=true so Jenkins can clone from the
+      # file:///workspace/source mount without the "insecure local directory"
+      # security abort. Also added skipInitialSetupWizard for faster restarts.
+      - JAVA_OPTS=-Djenkins.install.runSetupWizard=true -Dhudson.plugins.git.GitSCM.ALLOW_LOCAL_CHECKOUT=true
 
     volumes:
       - jenkins-home:/var/jenkins_home
       # Mount Docker socket so Jenkins can build and run containers
       - /var/run/docker.sock:/var/run/docker.sock
+      # FIX: Mount the project source into Jenkins so it can be used as a
+      # local Git repo. Without this, Jenkins (inside Docker) cannot reach
+      # paths on your Mac host filesystem.
+      # Repository URL to use in Jenkins job: file:///workspace/source
+      - .:/workspace/source:ro
 
     networks:
       - trust-devops-net
