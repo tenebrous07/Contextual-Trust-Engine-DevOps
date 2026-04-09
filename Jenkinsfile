@@ -224,6 +224,9 @@ print('Audit log written.')
         stage('Push to Registry') {
             steps {
                 script {
+                    // Default: use local image name for deploy (no registry prefix)
+                    env.DEPLOY_IMAGE = "${env.APP_NAME}:${env.IMAGE_TAG}"
+
                     try {
                         withCredentials([usernamePassword(
                             credentialsId: 'docker-credentials',
@@ -239,13 +242,16 @@ print('Audit log written.')
                                 echo "✅ Pushed: \${DOCKER_USR}/${env.APP_NAME}:${env.IMAGE_TAG}"
                                 printf '%s' "\${DOCKER_USR}" > .docker_usr.txt
                             """
-                            env.REGISTRY_USR = sh(script: 'cat .docker_usr.txt', returnStdout: true).trim()
+                            // If push succeeded, use the registry image for deploy
+                            def usr = sh(script: 'cat .docker_usr.txt', returnStdout: true).trim()
+                            env.DEPLOY_IMAGE = "${usr}/${env.APP_NAME}:${env.IMAGE_TAG}"
                         }
                     } catch (e) {
                         echo "⚠️  Registry push skipped: ${e.message}"
                         echo "    Add 'docker-credentials' in Jenkins → Manage Credentials to enable."
-                        env.REGISTRY_USR = env.APP_NAME
+                        // Keep DEPLOY_IMAGE as local image (set above)
                     }
+                    echo "Deploy image: ${env.DEPLOY_IMAGE}"
                 }
             }
         }
@@ -266,7 +272,7 @@ print('Audit log written.')
                         -e DEPLOY_LOCATION=${params.DEPLOY_LOCATION ?: 'office'} \\
                         -e DEVICE_STATUS=${params.DEVICE_STATUS ?: 'secure'} \\
                         -e NETWORK_CONDITION=${params.NETWORK_CONDITION ?: 'corporate_lan'} \\
-                        ${env.REGISTRY_USR}/${env.APP_NAME}:${env.IMAGE_TAG}
+                        ${env.DEPLOY_IMAGE}
                     echo "✅ Production deployment complete"
                 """
             }
@@ -288,7 +294,7 @@ print('Audit log written.')
                         -e DEPLOY_LOCATION=${params.DEPLOY_LOCATION ?: 'office'} \\
                         -e DEVICE_STATUS=${params.DEVICE_STATUS ?: 'secure'} \\
                         -e NETWORK_CONDITION=${params.NETWORK_CONDITION ?: 'corporate_lan'} \\
-                        ${env.REGISTRY_USR}/${env.APP_NAME}:${env.IMAGE_TAG}
+                        ${env.DEPLOY_IMAGE}
                     echo "⚠️  Staging deployment complete — awaiting manual promotion to production"
                 """
             }
