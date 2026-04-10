@@ -205,12 +205,18 @@ pipeline {
                         sh '''
                             echo "=== pytest ==="
                             cd "${WORKSPACE}"
-                            # Run pytest if test files exist; otherwise run inline test
-                            # -maxdepth 3 avoids scanning .git internals; skip __pycache__ dirs
-                            if find . -maxdepth 3 \
-                                   -not -path './.git/*' \
-                                   -not -path './__pycache__/*' \
-                                   \( -name "test_*.py" -o -name "*_test.py" \) | grep -q .; then
+                            # NOTE: Avoid \( \) in find — Groovy parser treats \( as an
+                            # invalid escape even inside single-quoted strings and fails
+                            # at compile time with "unexpected char: '\\'".
+                            # Use shell variable assignment instead.
+                            TEST_A=$(find . -maxdepth 3 -name "test_*.py" \
+                                         -not -path "./.git/*" \
+                                         -not -path "./__pycache__/*" 2>/dev/null)
+                            TEST_B=$(find . -maxdepth 3 -name "*_test.py" \
+                                         -not -path "./.git/*" \
+                                         -not -path "./__pycache__/*" 2>/dev/null)
+                            if [ -n "$TEST_A" ] || [ -n "$TEST_B" ]; then
+                                echo "Discovered test files — running pytest"
                                 pytest . -v --tb=short \
                                     --ignore=init.groovy.d \
                                     --ignore=.git \
