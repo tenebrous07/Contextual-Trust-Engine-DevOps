@@ -205,10 +205,8 @@ pipeline {
                         sh '''
                             echo "=== pytest ==="
                             cd "${WORKSPACE}"
-                            # NOTE: Avoid \( \) in find — Groovy parser treats \( as an
-                            # invalid escape even inside single-quoted strings and fails
-                            # at compile time with "unexpected char: '\\'".
-                            # Use shell variable assignment instead.
+                            # Capture test files into variables — avoids backslash-paren
+                            # in find expressions, which trips up the Groovy parser.
                             TEST_A=$(find . -maxdepth 3 -name "test_*.py" \
                                          -not -path "./.git/*" \
                                          -not -path "./__pycache__/*" 2>/dev/null)
