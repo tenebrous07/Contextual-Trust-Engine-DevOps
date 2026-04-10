@@ -64,12 +64,17 @@ ENV PIP_BREAK_SYSTEM_PACKAGES=1
 
 # ── Pre-install ALL Python tool dependencies ──────────────────────────────────
 # Installed once here so the Jenkinsfile NEVER needs to run pip install.
+#
+# NOTE: Do NOT run `pip install --upgrade pip` here.
+#   The Debian apt-installed pip has no RECORD file, so pip cannot uninstall
+#   itself to upgrade → "error: uninstall-no-record-file". The apt pip (25.x)
+#   is already modern enough; no upgrade is needed.
+#
 # Explicit minimum versions for Python 3.13 AST/stdlib compatibility:
 #   bandit  >= 1.7.7  — Python 3.13 AST support
 #   pytest  >= 7.4.0  — stable on 3.12/3.13
 #   ruff    >= 0.3.0  — fast Rust linter, full 3.13 support
-RUN pip3 install --no-cache-dir --upgrade pip \
-    && pip3 install --no-cache-dir \
+RUN pip3 install --no-cache-dir \
         "pytest>=7.4.0" \
         "pytest-cov>=4.1.0" \
         "bandit>=1.7.7" \
