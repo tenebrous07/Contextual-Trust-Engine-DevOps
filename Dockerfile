@@ -3,14 +3,16 @@
 #  Multi-stage build: builder → runtime
 # =============================================================================
 #
-#  Build:  docker build -t trust-devops-framework:latest .
-#  Run:    docker run --rm trust-devops-framework:latest
+#  FIX: replaced --target /deps with a proper Python virtualenv.
+#  `pip install --target` can fail with certain packages that have C extensions
+#  or conflict with the existing Python path. A venv is the correct,
+#  reliable way to isolate deps in a multi-stage Docker build.
 #
-#  DESIGN:
-#    Stage 1 (builder)  — install all Python deps into /deps (isolated layer)
-#    Stage 2 (runtime)  — copy only /deps + source files; no pip, no build tools
+#  Stage 1 (builder): create /venv, install all deps into it
+#  Stage 2 (runtime): copy /venv + source; run as non-root appuser
 #
-#  This keeps the production image small (~120MB) and free of build tooling.
+#  Build: docker build -t trust-devops-framework:latest .
+#  Run:   docker run --rm trust-devops-framework:latest
 # =============================================================================
 
 # ── Stage 1: Builder ──────────────────────────────────────────────────────────
@@ -18,15 +20,14 @@ FROM python:3.13-slim AS builder
 
 WORKDIR /build
 
-# Copy requirements first so this layer is cached until requirements change
+# Copy requirements first — layer is cached until requirements.txt changes
 COPY requirements.txt .
 
-# Install into /deps — keeps the layer self-contained and easy to COPY
-RUN pip install --upgrade pip --quiet \
-    && pip install \
-        --no-cache-dir \
-        --target /deps \
-        -r requirements.txt
+# Create virtualenv and install deps into it
+# venv is the correct isolation mechanism for multi-stage Python builds
+RUN python3 -m venv /venv \
+    && /venv/bin/pip install --upgrade pip --quiet \
+    && /venv/bin/pip install --no-cache-dir -r requirements.txt
 
 
 # ── Stage 2: Runtime ──────────────────────────────────────────────────────────
@@ -38,20 +39,20 @@ LABEL description="Trust-based deployment policy engine"
 
 WORKDIR /app
 
-# Create non-root user for security
+# Non-root user for security
 RUN groupadd -r appuser && useradd -r -g appuser -d /app appuser
 
-# Copy installed packages from builder stage
-COPY --from=builder /deps /app/deps
+# Copy the entire virtualenv from the builder stage
+COPY --from=builder /venv /venv
 
-# Copy only the application source files (no tests, no scripts, no __pycache__)
+# Copy only the application source files
 COPY trust_engine.py       ./
 COPY policy_engine.py      ./
 COPY pipeline_simulator.py ./
 COPY scenarios.json        ./
 
-# Add /app/deps to PYTHONPATH so imports resolve correctly
-ENV PYTHONPATH=/app/deps \
+# Use the venv's Python and binaries by default
+ENV PATH="/venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     APP_ENV=production \
@@ -65,14 +66,13 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=15s --retries=3 \
 from trust_engine import evaluate_trust; \
 r = evaluate_trust({'user_role':'admin','location':'office','device_status':'secure',\
 'time_context':'working_hours','network_condition':'corporate_lan'}); \
-assert r['trust_score'] > 0, f'health check failed: score={r[\"trust_score\"]}'" \
+assert r['trust_score'] > 0" \
     || exit 1
 
-# Default: run a self-test then wait (keeps container alive, responds to SIGTERM)
+# Default: run self-test then stay alive (responds to SIGTERM)
 CMD ["python3", "-c", "\
-import signal, logging, sys\n\
+import signal, logging\n\
 logging.basicConfig(level=logging.INFO, format='%(asctime)s [TRUST ENGINE] %(message)s')\n\
-sys.path.insert(0, '/app/deps')\n\
 from trust_engine import evaluate_trust\n\
 from policy_engine import evaluate_policy\n\
 ctx = {'user_role':'admin','location':'office','device_status':'secure',\

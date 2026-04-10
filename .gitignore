@@ -1,1 +1,30 @@
+# ── Secrets (never commit real credentials) ───────────────────────────────────
 credentials.env.local
+
+# ── Python bytecode ───────────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyo
+
+# ── Test / coverage artefacts ─────────────────────────────────────────────────
+.pytest_cache/
+.coverage
+htmlcov/
+*.xml
+
+# ── Pipeline-generated files (written by Jenkins at runtime) ─────────────────
+run_trust_eval.py
+trust_audit.json
+
+# ── HTML reports (generated docs, not source) ─────────────────────────────────
+project-explainer.html
+analysis-report.html
+architecture.html
+
+# ── Misc ──────────────────────────────────────────────────────────────────────
+.DS_Store
+*.egg-info/
+dist/
+build/
+.env

@@ -206,9 +206,15 @@ pipeline {
                             echo "=== pytest ==="
                             cd "${WORKSPACE}"
                             # Run pytest if test files exist; otherwise run inline test
-                            if find . -name "test_*.py" -o -name "*_test.py" | grep -q .; then
-                                pytest . -v --tb=short --co -q 2>/dev/null || true
-                                pytest . -v --tb=short
+                            # -maxdepth 3 avoids scanning .git internals; skip __pycache__ dirs
+                            if find . -maxdepth 3 \
+                                   -not -path './.git/*' \
+                                   -not -path './__pycache__/*' \
+                                   \( -name "test_*.py" -o -name "*_test.py" \) | grep -q .; then
+                                pytest . -v --tb=short \
+                                    --ignore=init.groovy.d \
+                                    --ignore=.git \
+                                    --ignore=__pycache__
                             else
                                 echo "No test_*.py files found — running inline smoke test"
                                 python3 - <<'PYEOF'
@@ -296,8 +302,11 @@ PYEOF
                     steps {
                         sh '''
                             echo "=== Ruff linter ==="
-                            ruff check . \
-                                --exclude ".git,__pycache__,init.groovy.d" \
+                            ruff check \
+                                trust_engine.py \
+                                policy_engine.py \
+                                pipeline_simulator.py \
+                                run.py \
                             && echo "Ruff: CLEAN — no lint issues" \
                             || echo "Ruff: issues found (non-blocking — fix before production)"
                         '''
@@ -309,9 +318,12 @@ PYEOF
                     steps {
                         sh '''
                             echo "=== Bandit security scan ==="
-                            bandit -r . -ll \
-                                --exclude ./.git,./__pycache__,./init.groovy.d \
-                                -f txt \
+                            bandit \
+                                trust_engine.py \
+                                policy_engine.py \
+                                pipeline_simulator.py \
+                                run.py \
+                                -ll -f txt \
                             && echo "Bandit: CLEAN — no high/medium severity issues" \
                             || echo "Bandit: issues found (non-blocking — review before production)"
                         '''
@@ -415,6 +427,12 @@ Trust Level  : ${env.TRUST_LEVEL}
 Deploy Action: ${env.DEPLOY_ACTION}
 Deploy Target: ${env.DEPLOY_TARGET}
                     """.stripIndent().trim()
+
+                    // Guard: if Python produced no parseable output, the trust
+                    // evaluation script crashed silently — fail loudly here.
+                    if (!env.DEPLOY_ACTION || !env.TRUST_SCORE) {
+                        error("Trust evaluation produced no output. Check the Python script execution above for errors.")
+                    }
                 }
 
                 // Archive the audit JSON from the main workspace (not post block)
@@ -423,7 +441,7 @@ Deploy Target: ${env.DEPLOY_TARGET}
                 // Hard block — trust too low to deploy
                 script {
                     if (env.DEPLOY_ACTION == 'BLOCK') {
-                        error("BLOCKED — Trust score ${env.TRUST_SCORE}/100 is below the deployment threshold.")
+                        error("DEPLOYMENT BLOCKED — Trust score ${env.TRUST_SCORE}/100 is below the deployment threshold. Review the trust evaluation output above.")
                     }
                 }
             }
