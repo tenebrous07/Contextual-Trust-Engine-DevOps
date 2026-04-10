@@ -79,11 +79,13 @@ pipeline {
 
     // ── Global environment ────────────────────────────────────────────────────
     environment {
-        APP_NAME       = 'trust-devops-framework'
-        // DOCKER_BUILDKIT=1 enables BuildKit for ALL docker commands in this
-        // pipeline. BuildKit is required for multi-stage builds, cache mounts,
-        // and is more reliable than the legacy builder on all Docker versions.
-        DOCKER_BUILDKIT = '1'
+        APP_NAME = 'trust-devops-framework'
+        // DOCKER_BUILDKIT=1 is intentionally removed.
+        // Docker 23+ enables BuildKit by default; the env var is redundant.
+        // On Docker 26-29 with socket-mounted CLI, DOCKER_BUILDKIT=1 now
+        // requires the buildx plugin binary — which is not present in the
+        // Jenkins container — causing: "buildx component is missing or broken".
+        // Leaving it unset lets the daemon use its own default (BuildKit on 28+).
     }
 
     options {

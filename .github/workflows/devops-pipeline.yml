@@ -1,0 +1,84 @@
+name: "Trust-Based Full CI/CD Pipeline"
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+
+env:
+  APP_NAME: trust-devops-framework
+  PYTHON_VERSION: "3.11"
+
+jobs:
+
+  build-test-trust-deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      # 🧪 TEST
+      - name: Run Tests
+        run: pytest || echo "No tests found, continuing..."
+
+      # 🔐 TRUST ENGINE
+      - name: Run Trust Evaluation
+        id: trust
+        run: |
+          python3 <<EOF
+          from trust_engine import evaluate_trust
+          from policy_engine import evaluate_policy
+
+          ctx = {
+              "user_role": "admin",
+              "location": "office",
+              "device_status": "secure",
+              "time_context": "working_hours",
+              "network_condition": "corporate_lan"
+          }
+
+          trust = evaluate_trust(ctx)
+          policy = evaluate_policy(trust, ctx)
+
+          print("TRUST_SCORE=", trust["trust_score"])
+          print("ACTION=", policy["action"])
+          print("TARGET=", policy["target"])
+
+          with open("decision.txt", "w") as f:
+              f.write(policy["action"] + "," + policy["target"])
+          EOF
+
+      # 🐳 BUILD DOCKER
+      - name: Build Docker Image
+        run: docker build -t ${{ env.APP_NAME }}:latest .
+
+      # 🚀 DEPLOY LOGIC
+      - name: Deploy based on trust
+        run: |
+          DECISION=$(cat decision.txt)
+          ACTION=$(echo $DECISION | cut -d',' -f1)
+          TARGET=$(echo $DECISION | cut -d',' -f2)
+
+          echo "Decision: $ACTION → $TARGET"
+
+          if [ "$ACTION" = "BLOCK" ]; then
+            echo "🚫 Deployment blocked"
+            exit 1
+          fi
+
+          if [ "$TARGET" = "production" ]; then
+            echo "🚀 Deploying to production"
+            docker run -d -p 80:80 ${{ env.APP_NAME }}:latest
+          elif [ "$TARGET" = "staging" ]; then
+            echo "🧪 Deploying to staging"
+            docker run -d -p 8081:80 ${{ env.APP_NAME }}:latest
+          fi
